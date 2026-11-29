@@ -13,7 +13,6 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.wifi.WifiInfo;
-import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
@@ -304,7 +303,7 @@ public final class MainActivity extends Activity {
         content.addView(buttons, bottomParams(dp(16)));
 
         TextView securityNote = new TextView(this);
-        securityNote.setText("权限说明：系统要求精确位置权限和定位开关才能读取 Wi-Fi 名称；Android 10 及以上的后台自动认证还需「始终允许」位置权限，Android 13 及以上还需附近设备权限。应用只在本机匹配 Wi-Fi 名称，不读取坐标或上传该信息。安全提示：校园网门户使用 HTTP 时，账号和密码可能在网络中被明文传输。请核对门户地址，仅在可信校园网内使用。应用不会上传账号信息或运行日志。支持 Dr.COM GET 登录接口。");
+        securityNote.setText("权限说明：系统要求精确位置权限和定位开关才能读取 Wi-Fi 名称；Android 10 及以上的后台自动认证还需「始终允许」位置权限，Android 13 及以上还需附近设备权限。应用只在本机使用 Wi-Fi 名称和接入点标识，不读取坐标或上传该信息。安全提示：校园网门户使用 HTTP 时，账号和密码可能在网络中被明文传输。请核对门户地址，仅在可信校园网内使用。应用不会上传账号信息或运行日志。支持 Dr.COM GET 登录接口。");
         securityNote.setTextSize(13);
         securityNote.setTextColor(resolveThemeColor(com.google.android.material.R.attr.colorOnSurfaceVariant));
         content.addView(securityNote);
@@ -504,9 +503,9 @@ public final class MainActivity extends Activity {
         CharSequence label = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
                 ? getPackageManager().getBackgroundPermissionOptionLabel() : "始终允许";
         String description = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                ? "后台服务只读取 Wi-Fi 名称来匹配目标网络，不读取 GPS 坐标。请在位置权限中选择「" + label
+                ? "后台服务只在本机读取 Wi-Fi 名称和接入点标识，不读取 GPS 坐标。请在位置权限中选择「" + label
                         + "」并开启精确位置。部分手机还需要在应用电池设置里允许后台活动。"
-                : "后台服务只读取 Wi-Fi 名称来匹配目标网络。若系统停止服务，请在应用电池设置里允许后台活动。";
+                : "后台服务只在本机读取 Wi-Fi 名称和接入点标识。若系统停止服务，请在应用电池设置里允许后台活动。";
         new MaterialAlertDialogBuilder(this)
                 .setTitle("后台权限设置")
                 .setMessage(description)
@@ -545,6 +544,16 @@ public final class MainActivity extends Activity {
             return;
         }
 
+        CredentialStore.MonitorState monitor = CredentialStore.getMonitorState(this);
+        if (monitor.enabled && WifiIdentity.missingMonitorPermission(this) == null) {
+            if (MonitorService.requestLogin(this)) {
+                Toast.makeText(this, "已请求后台认证，结果见「连接状态」", Toast.LENGTH_SHORT).show();
+            } else {
+                refreshStatus();
+            }
+            return;
+        }
+
         String expectedSsid = settings.ssid;
         Network network = findTargetNetwork(expectedSsid);
         if (network == null) {
@@ -553,17 +562,16 @@ public final class MainActivity extends Activity {
             return;
         }
         manualButton.setEnabled(false);
-        boolean automatic = CredentialStore.getMonitorState(this).listening;
-        if (!automatic) setStatus("正在手动认证…");
+        setStatus("正在手动认证…");
         manualExecutor.execute(() -> {
             CampusPortal.Result result = CampusPortal.authenticate(network, config);
             runOnUiThread(() -> {
                 if (isDestroyed()) return;
                 manualButton.setEnabled(true);
                 if (!CredentialStore.getMonitorState(this).listening) {
-                    setStatus(result.success ? "手动认证成功" : "手动认证未完成，请检查账号和门户设置");
+                    setStatus(result.message());
                 }
-                Toast.makeText(this, result.success ? "认证成功" : result.message, Toast.LENGTH_LONG).show();
+                Toast.makeText(this, result.message(), Toast.LENGTH_LONG).show();
             });
         });
     }
@@ -578,22 +586,12 @@ public final class MainActivity extends Activity {
             if (capabilities == null || !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
             wifiCount++;
             soleWifi = network;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && capabilities.getTransportInfo() instanceof WifiInfo) {
-                String ssid = WifiIdentity.cleanSsid(((WifiInfo) capabilities.getTransportInfo()).getSSID());
-                if (expectedSsid.equals(ssid)) return network;
-            }
+            if (expectedSsid.equals(WifiIdentity.ssidOf(WifiIdentity.infoFrom(capabilities)))) return network;
         }
-        // Legacy Wi-Fi identity is for the primary connection, not an arbitrary Network handle.
+        // WifiManager's identity is for the primary connection, not an arbitrary handle.
         if (wifiCount != 1) return null;
-        try {
-            WifiManager wifi = getApplicationContext().getSystemService(WifiManager.class);
-            if (wifi != null && expectedSsid.equals(WifiIdentity.cleanSsid(wifi.getConnectionInfo().getSSID()))) {
-                return soleWifi;
-            }
-        } catch (SecurityException ignored) {
-            // Permission can be revoked while the activity is open.
-        }
-        return null;
+        WifiInfo primary = WifiIdentity.readPrimaryInfo(this);
+        return expectedSsid.equals(WifiIdentity.ssidOf(primary)) ? soleWifi : null;
     }
 
     private void setMonitorChecked(boolean checked) {

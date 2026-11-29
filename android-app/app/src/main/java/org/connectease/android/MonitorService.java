@@ -5,60 +5,107 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.RouteInfo;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.TextUtils;
 
+import androidx.core.content.ContextCompat;
+
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class MonitorService extends Service {
     private static final String ACTION_STOP = "org.connectease.android.action.STOP";
+    private static final String ACTION_LOGIN_NOW = "org.connectease.android.action.LOGIN_NOW";
     static final String ACTION_STATUS_CHANGED = "org.connectease.android.action.STATUS_CHANGED";
     static final String STOPPED = "自动监听已停止";
     static final String STARTING = "正在启动后台监听…";
 
     private static final String CHANNEL_ID = "connection_monitor";
     private static final int NOTIFICATION_ID = 41;
-    private static final long[] RETRY_DELAYS_MS = {10_000, 30_000, 60_000, 120_000, 300_000};
+    private static final long LINK_SETTLE_MS = 2_000;
+    private static final long MIN_LOGIN_INTERVAL_MS = 5_000;
+    private static final long LINK_SNAPSHOT_INTERVAL_MS = 60_000;
+    private static final long EVALUATION_COALESCE_MS = 250;
+    private static final long HANDOFF_MEMORY_MS = 20_000;
+    private static final long MANUAL_REQUEST_WINDOW_MS = 15_000;
     // The provider reads this in the same :monitor process; it is not persisted across a kill.
     private static volatile boolean listening;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final Map<Network, ObservedWifi> wifiNetworks = new LinkedHashMap<>();
+    private final RoamingSession session = new RoamingSession();
+    private final Runnable evaluate = this::evaluatePendingEvents;
+    private final Runnable takeLinkSnapshot = this::refreshLocalLink;
+    private final Runnable runAttempt = this::authenticateWhenReady;
+    private final BroadcastReceiver linkEvents = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            // A hint, not a source of network identity. Never trust extras from a broadcast.
+            snapshotRequested = true;
+            enqueueEvaluation();
+        }
+    };
     private ConnectivityManager connectivityManager;
     private NotificationManager notificationManager;
     private WifiNetworkCallback networkCallback;
     private CredentialStore.Settings settings;
     private Network targetNetwork;
-    private Runnable retryRunnable;
     private String lastStatus;
     private boolean foreground;
+    private boolean linkEventsRegistered;
+    private boolean linkSnapshotQueued;
+    private boolean attemptQueued;
+    private boolean linkReady;
     private boolean requestInFlight;
-    private boolean validated;
-    private boolean captive;
-    private boolean authenticated;
-    private int retryIndex;
-    private long networkGeneration;
+    private boolean evaluationQueued;
+    private boolean snapshotRequested;
+    private long handoffMemoryUntil;
+    private long manualRequestUntil;
+    private long requestGeneration;
+    private long linkSettledAt;
+    private long retryAt;
+    private long lastAttemptAt = -MIN_LOGIN_INTERVAL_MS;
 
     static boolean isListening() {
         return listening;
     }
 
     static boolean requestStart(Context context) {
+        return requestStart(context, null);
+    }
+
+    static boolean requestLogin(Context context) {
+        return requestStart(context, ACTION_LOGIN_NOW);
+    }
+
+    private static boolean requestStart(Context context, String action) {
         try {
-            context.startForegroundService(new Intent(context, MonitorService.class));
+            context.startForegroundService(new Intent(context, MonitorService.class).setAction(action));
             return true;
         } catch (IllegalStateException | SecurityException error) {
             // Boot/restoration can be restricted by the system even if preferences are enabled.
@@ -114,18 +161,28 @@ public final class MonitorService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (listening && sameSettings(settings, current)) return START_STICKY;
+        boolean loginNow = ACTION_LOGIN_NOW.equals(action);
+        if (listening && sameSettings(settings, current)) {
+            if (loginNow) {
+                manualRequestUntil = SystemClock.uptimeMillis() + MANUAL_REQUEST_WINDOW_MS;
+                refreshLocalLink();
+            }
+            return START_STICKY;
+        }
 
-        // Re-register after a config change so Android delivers a fresh, permission-filtered snapshot.
+        // Re-register after a config change so Android delivers fresh, permission-filtered snapshots.
         unregisterWifiCallback();
-        resetTarget(null);
+        wifiNetworks.clear();
+        clearTarget();
         settings = current;
+        manualRequestUntil = loginNow ? SystemClock.uptimeMillis() + MANUAL_REQUEST_WINDOW_MS : 0;
         if (!registerWifiCallback()) {
             publishStatus("无法监听 Wi-Fi，请重新打开应用或检查系统后台限制");
             stopSelf();
             return START_NOT_STICKY;
         }
         listening = true;
+        registerLinkEvents();
         publishStatus(WifiIdentity.isLocationEnabled(this) ? "后台监听已启动，等待目标 Wi-Fi"
                 : WifiIdentity.LOCATION_DISABLED);
         return START_STICKY;
@@ -139,8 +196,11 @@ public final class MonitorService extends Service {
     @Override
     public void onDestroy() {
         listening = false;
+        handler.removeCallbacks(evaluate);
+        if (linkEventsRegistered) unregisterReceiver(linkEvents);
         unregisterWifiCallback();
-        resetTarget(null);
+        wifiNetworks.clear();
+        clearTarget();
         settings = null;
         executor.shutdownNow();
         if (foreground) stopForeground(STOP_FOREGROUND_REMOVE);
@@ -176,6 +236,26 @@ public final class MonitorService extends Service {
         }
     }
 
+    private void registerLinkEvents() {
+        if (linkEventsRegistered) return;
+        IntentFilter filter = new IntentFilter(WifiManager.NETWORK_STATE_CHANGED_ACTION);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        ContextCompat.registerReceiver(this, linkEvents, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
+        linkEventsRegistered = true;
+    }
+
+    private static final class ObservedWifi {
+        NetworkCapabilities capabilities;
+        LinkProperties properties;
+        boolean validated;
+        boolean captive;
+
+        void updateValidation(NetworkCapabilities snapshot) {
+            validated = snapshot.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+            captive = snapshot.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
+        }
+    }
+
     private final class WifiNetworkCallback extends ConnectivityManager.NetworkCallback {
         WifiNetworkCallback() {
             super();
@@ -186,130 +266,289 @@ public final class MonitorService extends Service {
             super(flags);
         }
 
-        @Override
-        public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
-            if (networkCallback == this && listening) inspectNetwork(network, capabilities);
+        @Override public void onAvailable(Network network) {
+            if (networkCallback == this) wifiNetworks.putIfAbsent(network, new ObservedWifi());
         }
 
-        @Override
-        public void onLost(Network network) {
-            if (networkCallback != this || !network.equals(targetNetwork)) return;
-            resetTarget(null);
-            publishStatus("目标 Wi-Fi 已断开，等待重新连接");
+        @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+            if (networkCallback != this || !listening) return;
+            ObservedWifi wifi = wifiNetworks.get(network);
+            if (wifi == null) return;
+            wifi.capabilities = capabilities;
+            wifi.updateValidation(capabilities);
+            enqueueEvaluation();
+        }
+
+        @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+            if (networkCallback != this || !listening) return;
+            ObservedWifi wifi = wifiNetworks.get(network);
+            if (wifi == null) return;
+            wifi.properties = properties;
+            enqueueEvaluation();
+        }
+
+        @Override public void onLost(Network network) {
+            if (networkCallback != this || !listening) return;
+            wifiNetworks.remove(network);
+            if (network.equals(targetNetwork)) selectTarget(null);
+            enqueueEvaluation();
         }
     }
 
-    private void inspectNetwork(Network network, NetworkCapabilities capabilities) {
-        String ssid = readSsid(capabilities);
-        if (!settings.ssid.equals(ssid)) {
-            if (network.equals(targetNetwork)) resetTarget(null);
-            if (targetNetwork != null) return;
-            if (ssid == null) {
-                String reason = WifiIdentity.missingMonitorPermission(this);
-                if (reason == null) {
-                    reason = WifiIdentity.isLocationEnabled(this) ? "暂无法读取 Wi-Fi 名称，请重新连接 Wi-Fi"
-                            : WifiIdentity.LOCATION_DISABLED;
-                }
-                publishStatus(reason);
+    private void enqueueEvaluation() {
+        if (!listening || evaluationQueued) return;
+        evaluationQueued = true;
+        handler.postDelayed(evaluate, EVALUATION_COALESCE_MS);
+    }
+
+    private void evaluatePendingEvents() {
+        evaluationQueued = false;
+        if (snapshotRequested) {
+            snapshotRequested = false;
+            refreshLocalLink();
+        } else {
+            evaluateWifi();
+        }
+    }
+
+    private void evaluateWifi() {
+        inspectWifi();
+        scheduleAttempt();
+    }
+
+    private void inspectWifi() {
+        if (!listening || settings == null) return;
+        String permissionProblem = WifiIdentity.missingMonitorPermission(this);
+        if (permissionProblem != null || !WifiIdentity.isLocationEnabled(this)) {
+            clearTarget();
+            publishStatus(permissionProblem != null ? permissionProblem : WifiIdentity.LOCATION_DISABLED);
+            return;
+        }
+
+        // WifiManager reports the primary Wi-Fi only. Never pair it with an arbitrary handle.
+        WifiInfo primary = wifiNetworks.size() == 1 ? WifiIdentity.readPrimaryInfo(this) : null;
+        String primarySsid = WifiIdentity.ssidOf(primary);
+        Network matchedNetwork = null;
+        ObservedWifi matched = null;
+        String matchedAp = null;
+        boolean redacted = false;
+        for (Map.Entry<Network, ObservedWifi> entry : wifiNetworks.entrySet()) {
+            ObservedWifi wifi = entry.getValue();
+            if (wifi.capabilities == null) {
+                redacted = true;
+                continue;
+            }
+            WifiInfo info = WifiIdentity.infoFrom(wifi.capabilities);
+            String callbackSsid = WifiIdentity.ssidOf(info);
+            if (primarySsid != null && callbackSsid != null && !primarySsid.equals(callbackSsid)) {
+                // Two views disagree momentarily during a switch; wait instead of sending credentials.
+                redacted = true;
+                continue;
+            }
+            String ssid = callbackSsid != null ? callbackSsid : primarySsid;
+            if (ssid == null) redacted = true;
+            if (!settings.ssid.equals(ssid)) continue;
+            matchedNetwork = entry.getKey();
+            matched = wifi;
+            // The local snapshot can see a new AP even when the callback wasn't delivered.
+            String primaryAp = primarySsid != null ? WifiIdentity.accessPointOf(primary) : null;
+            matchedAp = primaryAp != null ? primaryAp : WifiIdentity.accessPointOf(info);
+            if (matchedNetwork.equals(targetNetwork)) break;
+        }
+        if (matched == null) {
+            if (redacted) {
+                // The SSID can briefly disappear during a roam. Stop sending, but keep our baseline.
+                linkReady = false;
+                cancelAttempt();
+                queueLocalSnapshot();
+                publishStatus("暂无法确认当前 Wi-Fi，等待系统更新网络信息");
+            } else if (!wifiNetworks.isEmpty()) {
+                clearTarget();
+                publishStatus("后台监听中，未匹配到目标 Wi-Fi");
             } else {
-                publishStatus("后台监听中，当前不是目标 Wi-Fi");
+                selectTarget(null);
+                cancelLocalSnapshot();
+                publishStatus("后台监听中，等待目标 Wi-Fi");
             }
             return;
         }
 
-        if (!network.equals(targetNetwork)) resetTarget(network);
-        boolean nowValidated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
-        boolean nowCaptive = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
-        if (nowValidated || validated || (authenticated && nowCaptive && !captive)) {
-            // Don't keep a cached successful login after Android detects a lost/expired session.
-            networkGeneration++;
-            cancelRetry();
-            retryIndex = 0;
-            authenticated = false;
+        long now = SystemClock.uptimeMillis();
+        selectTarget(matchedNetwork);
+        RoamingSession.Link link = linkIdentity(matched.properties);
+        if (!linkReady && link != null) linkSettledAt = now + LINK_SETTLE_MS;
+        linkReady = link != null;
+        RoamingSession.Change change = session.observe(matchedAp, link, matched.validated, matched.captive);
+        if (change != RoamingSession.Change.NONE) {
+            cancelAttempt();
+            retryAt = 0;
+            if (change != RoamingSession.Change.SYSTEM_ONLINE) linkSettledAt = now + LINK_SETTLE_MS;
         }
-        validated = nowValidated;
-        captive = nowCaptive;
-        if (validated) {
-            publishStatus("后台监听中，目标 Wi-Fi 已联网");
-        } else {
-            attemptIfNeeded();
+        if (manualRequestUntil > now) {
+            manualRequestUntil = 0;
+            // Join a current request; otherwise override a stale success or a pending backoff.
+            if (!requestInFlight || requestGeneration != session.generation()) {
+                session.requestLoginNow();
+                cancelAttempt();
+                retryAt = 0;
+                publishStatus("已请求重新认证，等待当前 Wi-Fi 就绪…");
+            }
         }
+        if (change == RoamingSession.Change.ROAMED) {
+            publishStatus("检测到校园 Wi-Fi 漫游，正在等待链路稳定…");
+        } else if (!linkReady) {
+            publishStatus("已连接目标 Wi-Fi，等待网络地址…");
+        } else if (session.isOnline()) {
+            publishStatus("后台监听中，Android 已验证目标 Wi-Fi 联网");
+        }
+        queueLocalSnapshot();
     }
 
-    private void attemptIfNeeded() {
-        if (!listening || targetNetwork == null || settings == null || validated || authenticated
-                || requestInFlight || retryRunnable != null || !CredentialStore.getMonitorState(this).enabled) {
+    private void queueLocalSnapshot() {
+        if (linkSnapshotQueued) return;
+        linkSnapshotQueued = true;
+        // Handler uptime excludes deep sleep. This doesn't scan, send HTTP, set an alarm or hold a wake lock.
+        handler.postDelayed(takeLinkSnapshot, LINK_SNAPSHOT_INTERVAL_MS);
+    }
+
+    private void cancelLocalSnapshot() {
+        handler.removeCallbacks(takeLinkSnapshot);
+        linkSnapshotQueued = false;
+    }
+
+    private void refreshLocalLink() {
+        cancelLocalSnapshot();
+        if (!listening) return;
+        readTargetSnapshot();
+        evaluateWifi();
+    }
+
+    private void readTargetSnapshot() {
+        ObservedWifi wifi = wifiNetworks.get(targetNetwork);
+        if (wifi == null) return;
+        NetworkCapabilities current = connectivityManager.getNetworkCapabilities(targetNetwork);
+        if (current == null || !current.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            wifi.properties = null;
+            return;
+        }
+        // Keep the callback's permission-filtered WifiInfo; this lookup is for link and validation only.
+        wifi.updateValidation(current);
+        wifi.properties = connectivityManager.getLinkProperties(targetNetwork);
+    }
+
+    private void scheduleAttempt() {
+        if (attemptQueued || !canAttempt()) return;
+        attemptQueued = true;
+        handler.postAtTime(runAttempt, nextAttemptAt());
+    }
+
+    private long nextAttemptAt() {
+        return Math.max(Math.max(linkSettledAt, retryAt), lastAttemptAt + MIN_LOGIN_INTERVAL_MS);
+    }
+
+    private boolean canAttempt() {
+        return listening && targetNetwork != null && linkReady && !requestInFlight && session.needsLogin();
+    }
+
+    private void authenticateWhenReady() {
+        attemptQueued = false;
+        // Re-read the bound link and local identity after the settle/backoff window.
+        readTargetSnapshot();
+        inspectWifi();
+        if (!canAttempt() || !CredentialStore.getMonitorState(this).enabled) return;
+        long now = SystemClock.uptimeMillis();
+        if (now < nextAttemptAt()) {
+            scheduleAttempt();
             return;
         }
         Network network = targetNetwork;
-        long generation = networkGeneration;
         CredentialStore.AuthConfig auth = settings.auth;
+        long generation = session.generation();
+        requestGeneration = generation;
         requestInFlight = true;
-        publishStatus("发现目标 Wi-Fi，正在后台认证…");
+        lastAttemptAt = now;
+        publishStatus("正在通过目标 Wi-Fi 认证…");
         executor.execute(() -> {
             CampusPortal.Result result = CampusPortal.authenticate(network, auth);
-            handler.post(() -> {
-                requestInFlight = false;
-                if (!listening || generation != networkGeneration) {
-                    attemptIfNeeded();
-                    return;
-                }
-                if (!CredentialStore.getMonitorState(this).enabled) return;
-                if (result.success) {
-                    authenticated = true;
-                    retryIndex = 0;
-                    publishStatus("后台认证成功");
-                } else {
-                    scheduleRetry(network);
-                }
-            });
+            handler.post(() -> finishAttempt(generation, result));
         });
     }
 
-    private void scheduleRetry(Network network) {
-        cancelRetry();
-        long delay = RETRY_DELAYS_MS[retryIndex];
-        retryIndex = Math.min(retryIndex + 1, RETRY_DELAYS_MS.length - 1);
-        retryRunnable = () -> {
-            retryRunnable = null;
-            if (network.equals(targetNetwork)) attemptIfNeeded();
-        };
-        handler.postDelayed(retryRunnable, delay);
-        publishStatus("认证未完成，将在 " + (delay / 1000) + " 秒后重试；可检查账号和门户设置");
+    private void finishAttempt(long generation, CampusPortal.Result result) {
+        if (!listening || !CredentialStore.getMonitorState(this).enabled) {
+            requestInFlight = false;
+            return;
+        }
+        readTargetSnapshot();
+        inspectWifi();
+        requestInFlight = false;
+        if (generation != session.generation() || !linkReady) {
+            scheduleAttempt();
+            return;
+        }
+        if (result.outcome() == CampusPortal.Outcome.ACCEPTED) {
+            session.loginAccepted();
+            publishStatus(session.isOnline() ? "后台认证成功，Android 报告目标 Wi-Fi 已联网"
+                    : "门户已接受认证，Android 尚未验证联网");
+            return;
+        }
+        long delay = session.loginFailed(result.outcome() != CampusPortal.Outcome.REJECTED,
+                result.outcome() == CampusPortal.Outcome.ALREADY_ONLINE);
+        if (delay == RoamingSession.NO_RETRY) {
+            publishStatus(result.message() + "；已暂停自动重试，可点「立即登录」");
+            return;
+        }
+        retryAt = SystemClock.uptimeMillis() + delay;
+        long waitSeconds = (nextAttemptAt() - SystemClock.uptimeMillis() + 999) / 1000;
+        publishStatus(result.message() + "；约 " + waitSeconds + " 秒后重试");
+        scheduleAttempt();
     }
 
-    private void resetTarget(Network network) {
+    private void selectTarget(Network network) {
+        if (Objects.equals(targetNetwork, network)) return;
+        long now = SystemClock.elapsedRealtime();
+        if (targetNetwork != null) handoffMemoryUntil = now + HANDOFF_MEMORY_MS;
+        if (now < handoffMemoryUntil) session.detach();
+        else session.reset();
         targetNetwork = network;
-        networkGeneration++;
-        validated = false;
-        captive = false;
-        authenticated = false;
-        cancelRetry();
-        retryIndex = 0;
+        linkReady = false;
+        linkSettledAt = 0;
+        retryAt = 0;
+        cancelAttempt();
+        cancelLocalSnapshot();
     }
 
-    private void cancelRetry() {
-        if (retryRunnable != null) {
-            handler.removeCallbacks(retryRunnable);
-            retryRunnable = null;
-        }
+    private void clearTarget() {
+        selectTarget(null);
+        handoffMemoryUntil = 0;
+        session.reset();
+        cancelLocalSnapshot();
     }
 
-    private String readSsid(NetworkCapabilities capabilities) {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && capabilities.getTransportInfo() instanceof WifiInfo) {
-                String ssid = WifiIdentity.cleanSsid(((WifiInfo) capabilities.getTransportInfo()).getSSID());
-                if (ssid != null) return ssid;
-            }
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                // Older Android versions only expose the primary Wi-Fi identity through WifiManager.
-                WifiManager wifiManager = getApplicationContext().getSystemService(WifiManager.class);
-                if (wifiManager != null) return WifiIdentity.cleanSsid(wifiManager.getConnectionInfo().getSSID());
-            }
-        } catch (SecurityException ignored) {
-            // Android can redact SSID if permissions or the device location toggle change.
+    private void cancelAttempt() {
+        handler.removeCallbacks(runAttempt);
+        attemptQueued = false;
+    }
+
+    private static RoamingSession.Link linkIdentity(LinkProperties properties) {
+        if (properties == null) return null;
+        boolean hasAddress = false;
+        Set<String> ipv4 = new HashSet<>();
+        Set<String> gateways = new HashSet<>();
+        for (LinkAddress linkAddress : properties.getLinkAddresses()) {
+            InetAddress address = linkAddress.getAddress();
+            if (address.isLinkLocalAddress() || address.isLoopbackAddress()) continue;
+            hasAddress = true;
+            if (address instanceof Inet4Address) ipv4.add(linkAddress.toString());
         }
-        return null;
+        if (!hasAddress) return null;
+        for (RouteInfo route : properties.getRoutes()) {
+            if (route.isDefaultRoute() && route.getDestination().getAddress() instanceof Inet4Address) {
+                InetAddress gateway = route.getGateway();
+                gateways.add(gateway == null ? "" : gateway.getHostAddress());
+            }
+        }
+        return new RoamingSession.Link(properties.getInterfaceName(), ipv4, gateways);
     }
 
     private static boolean sameSettings(CredentialStore.Settings a, CredentialStore.Settings b) {

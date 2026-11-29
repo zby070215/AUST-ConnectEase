@@ -4,9 +4,14 @@ import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.location.LocationManager;
-import android.os.Build;
+import android.net.MacAddress;
+import android.net.NetworkCapabilities;
+import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
+import android.os.Build;
 import android.text.TextUtils;
+
+import java.util.Locale;
 
 final class WifiIdentity {
     static final String BACKGROUND_PERMISSION_NEEDED =
@@ -40,7 +45,50 @@ final class WifiIdentity {
         return null;
     }
 
-    static String cleanSsid(String ssid) {
+    static WifiInfo infoFrom(NetworkCapabilities capabilities) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                && capabilities.getTransportInfo() instanceof WifiInfo) {
+            return (WifiInfo) capabilities.getTransportInfo();
+        }
+        return null;
+    }
+
+    @SuppressWarnings("deprecation") // Only used where there is exactly one Wi-Fi Network handle.
+    static WifiInfo readPrimaryInfo(Context context) {
+        try {
+            WifiManager wifi = context.getApplicationContext().getSystemService(WifiManager.class);
+            return wifi == null ? null : wifi.getConnectionInfo();
+        } catch (SecurityException ignored) {
+            return null;
+        }
+    }
+
+    static String ssidOf(WifiInfo info) {
+        return info == null ? null : cleanSsid(info.getSSID());
+    }
+
+    static String accessPointOf(WifiInfo info) {
+        if (info == null) return null;
+        // A link switch within a Wi-Fi 7 multi-link AP is not an AP change.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            MacAddress mld = info.getApMldMacAddress();
+            if (mld != null) {
+                String address = cleanApAddress(mld.toString());
+                if (address != null) return address;
+            }
+        }
+        return cleanApAddress(info.getBSSID());
+    }
+
+    private static String cleanApAddress(String address) {
+        if (TextUtils.isEmpty(address) || "02:00:00:00:00:00".equals(address)
+                || "00:00:00:00:00:00".equals(address) || "ff:ff:ff:ff:ff:ff".equalsIgnoreCase(address)) {
+            return null;
+        }
+        return address.toLowerCase(Locale.ROOT);
+    }
+
+    private static String cleanSsid(String ssid) {
         if (TextUtils.isEmpty(ssid) || WifiManager.UNKNOWN_SSID.equalsIgnoreCase(ssid)) return null;
         if (ssid.length() >= 2 && ssid.startsWith("\"") && ssid.endsWith("\"")) {
             return ssid.substring(1, ssid.length() - 1);

@@ -5,11 +5,8 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
-import android.Manifest;
-import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
-import android.content.pm.PackageManager;
-import android.location.LocationManager;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -27,61 +24,110 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class MonitorService extends Service {
-    static final String ACTION_START = "org.connectease.android.action.START";
-    static final String ACTION_REFRESH = "org.connectease.android.action.REFRESH";
-    static final String ACTION_STOP = "org.connectease.android.action.STOP";
+    private static final String ACTION_STOP = "org.connectease.android.action.STOP";
     static final String ACTION_STATUS_CHANGED = "org.connectease.android.action.STATUS_CHANGED";
+    static final String STOPPED = "自动监听已停止";
+    static final String STARTING = "正在启动后台监听…";
 
     private static final String CHANNEL_ID = "connection_monitor";
     private static final int NOTIFICATION_ID = 41;
     private static final long[] RETRY_DELAYS_MS = {10_000, 30_000, 60_000, 120_000, 300_000};
+    // The provider reads this in the same :monitor process; it is not persisted across a kill.
+    private static volatile boolean listening;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private ConnectivityManager connectivityManager;
     private NotificationManager notificationManager;
-    private ConnectivityManager.NetworkCallback networkCallback;
-    private CredentialStore.AuthConfig config;
+    private WifiNetworkCallback networkCallback;
+    private CredentialStore.Settings settings;
     private Network targetNetwork;
-    private Network authenticatedNetwork;
     private Runnable retryRunnable;
-    private boolean callbackRegistered;
+    private String lastStatus;
+    private boolean foreground;
     private boolean requestInFlight;
+    private boolean validated;
+    private boolean captive;
+    private boolean authenticated;
     private int retryIndex;
+    private long networkGeneration;
+
+    static boolean isListening() {
+        return listening;
+    }
+
+    static boolean requestStart(Context context) {
+        try {
+            context.startForegroundService(new Intent(context, MonitorService.class));
+            return true;
+        } catch (IllegalStateException | SecurityException error) {
+            // Boot/restoration can be restricted by the system even if preferences are enabled.
+            CredentialStore.setStatus(context, "系统未启动后台监听，请重新打开应用或检查系统后台限制", true);
+            return false;
+        }
+    }
 
     @Override
     public void onCreate() {
         super.onCreate();
-        connectivityManager = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
-        notificationManager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        connectivityManager = getSystemService(ConnectivityManager.class);
+        notificationManager = getSystemService(NotificationManager.class);
         createNotificationChannel();
-        startForegroundCompat("正在启动监听");
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent == null ? ACTION_START : intent.getAction();
+        String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
-            CredentialStore.setMonitorEnabled(this, false);
+            CredentialStore.setMonitorEnabled(this, false, STOPPED);
             stopSelf();
             return START_NOT_STICKY;
         }
 
-        if (!CredentialStore.isMonitorEnabled(this)) {
+        // Promote promptly even on a sticky restart (the start Intent can be null).
+        try {
+            if (!foreground) {
+                startForegroundCompat(STARTING);
+                foreground = true;
+            }
+        } catch (IllegalStateException | SecurityException error) {
+            CredentialStore.setStatus(this, "系统未允许后台监听，请重新打开应用后重试", true);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (!CredentialStore.getMonitorState(this).enabled) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        String permissionProblem = WifiIdentity.missingMonitorPermission(this);
+        if (permissionProblem != null) {
+            publishStatus(permissionProblem);
             stopSelf();
             return START_NOT_STICKY;
         }
 
-        config = CredentialStore.loadAuth(this);
-        if (!hasUsableConfig(config)) {
-            CredentialStore.setMonitorEnabled(this, false);
-            publishStatus("请先填写并保存校园网账号、密码和门户地址");
+        CredentialStore.Settings current = CredentialStore.loadSettings(this);
+        if (current.auth == null || TextUtils.isEmpty(current.ssid)
+                || TextUtils.isEmpty(current.auth.account) || TextUtils.isEmpty(current.auth.password)
+                || TextUtils.isEmpty(current.auth.endpoint)) {
+            CredentialStore.setMonitorEnabled(this, false, "请先填写并保存校园网账号、密码和门户地址");
             stopSelf();
             return START_NOT_STICKY;
         }
+        if (listening && sameSettings(settings, current)) return START_STICKY;
 
-        registerWifiCallback();
-        publishStatus("自动监听已开启，等待目标 Wi-Fi");
+        // Re-register after a config change so Android delivers a fresh, permission-filtered snapshot.
+        unregisterWifiCallback();
+        resetTarget(null);
+        settings = current;
+        if (!registerWifiCallback()) {
+            publishStatus("无法监听 Wi-Fi，请重新打开应用或检查系统后台限制");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        listening = true;
+        publishStatus(WifiIdentity.isLocationEnabled(this) ? "后台监听已启动，等待目标 Wi-Fi"
+                : WifiIdentity.LOCATION_DISABLED);
         return START_STICKY;
     }
 
@@ -92,35 +138,41 @@ public final class MonitorService extends Service {
 
     @Override
     public void onDestroy() {
-        if (callbackRegistered && connectivityManager != null && networkCallback != null) {
-            try {
-                connectivityManager.unregisterNetworkCallback(networkCallback);
-            } catch (Exception ignored) {
-            }
-        }
-        if (retryRunnable != null) handler.removeCallbacks(retryRunnable);
+        listening = false;
+        unregisterWifiCallback();
+        resetTarget(null);
+        settings = null;
         executor.shutdownNow();
-        if (!CredentialStore.isMonitorEnabled(this)) {
-            publishStatus("自动监听已停止");
-        }
-        notificationManager.cancel(NOTIFICATION_ID);
+        if (foreground) stopForeground(STOP_FOREGROUND_REMOVE);
+        sendStatusChanged();
         super.onDestroy();
     }
 
-    private void registerWifiCallback() {
-        if (callbackRegistered) return;
+    private boolean registerWifiCallback() {
+        if (connectivityManager == null) return false;
         NetworkRequest request = new NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                 .build();
-        networkCallback = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        WifiNetworkCallback callback = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
                 ? new WifiNetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO)
                 : new WifiNetworkCallback();
-
         try {
-            connectivityManager.registerNetworkCallback(request, networkCallback);
-            callbackRegistered = true;
-        } catch (Exception ignored) {
-            publishStatus("无法监听 Wi-Fi 状态，请重新开启自动监听");
+            connectivityManager.registerNetworkCallback(request, callback, handler);
+            networkCallback = callback;
+            return true;
+        } catch (RuntimeException error) {
+            return false;
+        }
+    }
+
+    private void unregisterWifiCallback() {
+        WifiNetworkCallback callback = networkCallback;
+        networkCallback = null;
+        if (callback == null) return;
+        try {
+            connectivityManager.unregisterNetworkCallback(callback);
+        } catch (IllegalArgumentException ignored) {
+            // The callback was already removed by the system.
         }
     }
 
@@ -129,82 +181,85 @@ public final class MonitorService extends Service {
             super();
         }
 
-        @android.annotation.TargetApi(Build.VERSION_CODES.S)
+        @androidx.annotation.RequiresApi(Build.VERSION_CODES.S)
         WifiNetworkCallback(int flags) {
             super(flags);
         }
 
         @Override
         public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
-            handler.post(() -> inspectNetwork(network, capabilities));
+            if (networkCallback == this && listening) inspectNetwork(network, capabilities);
         }
 
         @Override
         public void onLost(Network network) {
-            handler.post(() -> {
-                if (network.equals(targetNetwork)) {
-                    targetNetwork = null;
-                    authenticatedNetwork = null;
-                    cancelRetry();
-                    retryIndex = 0;
-                    if (CredentialStore.isMonitorEnabled(MonitorService.this)) {
-                        publishStatus("Wi-Fi 已断开，等待重新连接");
-                    }
-                }
-            });
+            if (networkCallback != this || !network.equals(targetNetwork)) return;
+            resetTarget(null);
+            publishStatus("目标 Wi-Fi 已断开，等待重新连接");
         }
     }
 
     private void inspectNetwork(Network network, NetworkCapabilities capabilities) {
-        if (!CredentialStore.isMonitorEnabled(this) || config == null) return;
-        if (capabilities == null) return;
-        String ssid = readSsid(network, capabilities);
-        if (ssid == null) {
-            publishStatus("无法读取 Wi-Fi 名称，请检查" + wifiIdentityFailureReason());
-            return;
-        }
-
-        String expected = CredentialStore.getTargetSsid(this).trim();
-        if (!ssid.equals(expected)) {
-            if (network.equals(targetNetwork)) {
-                targetNetwork = null;
-                authenticatedNetwork = null;
-                cancelRetry();
-                retryIndex = 0;
+        String ssid = readSsid(capabilities);
+        if (!settings.ssid.equals(ssid)) {
+            if (network.equals(targetNetwork)) resetTarget(null);
+            if (targetNetwork != null) return;
+            if (ssid == null) {
+                String reason = WifiIdentity.missingMonitorPermission(this);
+                if (reason == null) {
+                    reason = WifiIdentity.isLocationEnabled(this) ? "暂无法读取 Wi-Fi 名称，请重新连接 Wi-Fi"
+                            : WifiIdentity.LOCATION_DISABLED;
+                }
+                publishStatus(reason);
+            } else {
+                publishStatus("后台监听中，当前不是目标 Wi-Fi");
             }
-            publishStatus("已监听，当前 Wi-Fi「" + ssid + "」不是目标网络");
             return;
         }
 
-        targetNetwork = network;
-        if (capabilities != null && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+        if (!network.equals(targetNetwork)) resetTarget(network);
+        boolean nowValidated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        boolean nowCaptive = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
+        if (nowValidated || validated || (authenticated && nowCaptive && !captive)) {
+            // Don't keep a cached successful login after Android detects a lost/expired session.
+            networkGeneration++;
             cancelRetry();
             retryIndex = 0;
-            publishStatus("目标 Wi-Fi 已联网，无需认证");
-            return;
+            authenticated = false;
         }
-        if (network.equals(authenticatedNetwork) || requestInFlight || retryRunnable != null) return;
-        attemptAuthentication(network);
+        validated = nowValidated;
+        captive = nowCaptive;
+        if (validated) {
+            publishStatus("后台监听中，目标 Wi-Fi 已联网");
+        } else {
+            attemptIfNeeded();
+        }
     }
 
-    private void attemptAuthentication(Network network) {
-        if (network == null || config == null || requestInFlight) return;
-        cancelRetry();
+    private void attemptIfNeeded() {
+        if (!listening || targetNetwork == null || settings == null || validated || authenticated
+                || requestInFlight || retryRunnable != null || !CredentialStore.getMonitorState(this).enabled) {
+            return;
+        }
+        Network network = targetNetwork;
+        long generation = networkGeneration;
+        CredentialStore.AuthConfig auth = settings.auth;
         requestInFlight = true;
-        publishStatus("发现目标 Wi-Fi，正在认证…");
-        CredentialStore.AuthConfig snapshot = config;
+        publishStatus("发现目标 Wi-Fi，正在后台认证…");
         executor.execute(() -> {
-            CampusPortal.Result result = CampusPortal.authenticate(network, snapshot);
+            CampusPortal.Result result = CampusPortal.authenticate(network, auth);
             handler.post(() -> {
                 requestInFlight = false;
-                if (!CredentialStore.isMonitorEnabled(this) || !network.equals(targetNetwork)) return;
+                if (!listening || generation != networkGeneration) {
+                    attemptIfNeeded();
+                    return;
+                }
+                if (!CredentialStore.getMonitorState(this).enabled) return;
                 if (result.success) {
-                    authenticatedNetwork = network;
+                    authenticated = true;
                     retryIndex = 0;
-                    cancelRetry();
-                    publishStatus("认证成功：" + result.message);
+                    publishStatus("后台认证成功");
                 } else {
-                    publishStatus(result.message);
                     scheduleRetry(network);
                 }
             });
@@ -213,16 +268,24 @@ public final class MonitorService extends Service {
 
     private void scheduleRetry(Network network) {
         cancelRetry();
-        int delayIndex = Math.min(retryIndex, RETRY_DELAYS_MS.length - 1);
-        long delay = RETRY_DELAYS_MS[delayIndex];
+        long delay = RETRY_DELAYS_MS[retryIndex];
         retryIndex = Math.min(retryIndex + 1, RETRY_DELAYS_MS.length - 1);
         retryRunnable = () -> {
             retryRunnable = null;
-            if (!network.equals(targetNetwork) || !CredentialStore.isMonitorEnabled(this)) return;
-            attemptAuthentication(network);
+            if (network.equals(targetNetwork)) attemptIfNeeded();
         };
         handler.postDelayed(retryRunnable, delay);
-        publishStatus("认证未完成，将在 " + (delay / 1000) + " 秒后重试");
+        publishStatus("认证未完成，将在 " + (delay / 1000) + " 秒后重试；可检查账号和门户设置");
+    }
+
+    private void resetTarget(Network network) {
+        targetNetwork = network;
+        networkGeneration++;
+        validated = false;
+        captive = false;
+        authenticated = false;
+        cancelRetry();
+        retryIndex = 0;
     }
 
     private void cancelRetry() {
@@ -232,58 +295,38 @@ public final class MonitorService extends Service {
         }
     }
 
-    private String readSsid(Network network, NetworkCapabilities capabilities) {
+    private String readSsid(NetworkCapabilities capabilities) {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && capabilities != null) {
-                Object transportInfo = capabilities.getTransportInfo();
-                if (transportInfo instanceof WifiInfo) {
-                    String ssid = cleanSsid(((WifiInfo) transportInfo).getSSID());
-                    if (ssid != null) return ssid;
-                }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && capabilities.getTransportInfo() instanceof WifiInfo) {
+                String ssid = WifiIdentity.cleanSsid(((WifiInfo) capabilities.getTransportInfo()).getSSID());
+                if (ssid != null) return ssid;
             }
-            WifiManager wifiManager = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
-            if (wifiManager != null) return cleanSsid(wifiManager.getConnectionInfo().getSSID());
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                // Older Android versions only expose the primary Wi-Fi identity through WifiManager.
+                WifiManager wifiManager = getApplicationContext().getSystemService(WifiManager.class);
+                if (wifiManager != null) return WifiIdentity.cleanSsid(wifiManager.getConnectionInfo().getSSID());
+            }
         } catch (SecurityException ignored) {
+            // Android can redact SSID if permissions or the device location toggle change.
         }
         return null;
     }
 
-    private String cleanSsid(String ssid) {
-        if (TextUtils.isEmpty(ssid) || WifiManager.UNKNOWN_SSID.equalsIgnoreCase(ssid)
-                || "<unknown ssid>".equalsIgnoreCase(ssid)) return null;
-        if (ssid.length() >= 2 && ssid.startsWith("\"") && ssid.endsWith("\"")) {
-            return ssid.substring(1, ssid.length() - 1);
-        }
-        return ssid;
-    }
-
-    private String wifiIdentityFailureReason() {
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            return "应用的精确位置权限";
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                && checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED) {
-            return "应用的附近设备权限";
-        }
-        LocationManager locationManager = (LocationManager) getSystemService(LOCATION_SERVICE);
-        boolean locationEnabled = locationManager != null && (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-                ? locationManager.isLocationEnabled()
-                : locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)
-                || locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER));
-        if (!locationEnabled) {
-            return "系统定位服务（请开启定位开关）";
-        }
-        return "系统权限设置；请重新连接 Wi-Fi 后重试";
-    }
-
-    private boolean hasUsableConfig(CredentialStore.AuthConfig value) {
-        return value != null && !TextUtils.isEmpty(value.account)
-                && !TextUtils.isEmpty(value.password) && !TextUtils.isEmpty(value.endpoint);
+    private static boolean sameSettings(CredentialStore.Settings a, CredentialStore.Settings b) {
+        return a != null && a.ssid.equals(b.ssid) && a.auth.account.equals(b.auth.account)
+                && a.auth.password.equals(b.auth.password) && a.auth.suffix.equals(b.auth.suffix)
+                && a.auth.endpoint.equals(b.auth.endpoint);
     }
 
     private void publishStatus(String status) {
-        CredentialStore.setStatus(this, status);
-        notificationManager.notify(NOTIFICATION_ID, buildNotification(status));
+        if (status.equals(lastStatus)) return;
+        lastStatus = status;
+        CredentialStore.setStatus(this, status, true);
+        if (foreground) notificationManager.notify(NOTIFICATION_ID, buildNotification(status));
+        sendStatusChanged();
+    }
+
+    private void sendStatusChanged() {
         sendBroadcast(new Intent(ACTION_STATUS_CHANGED).setPackage(getPackageName()));
     }
 
@@ -312,12 +355,13 @@ public final class MonitorService extends Service {
                 this, 1, stop, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_wifi)
-                .setContentTitle("安理易连")
+                .setContentTitle("安理易连 · 后台认证")
                 .setContentText(status)
                 .setContentIntent(contentIntent)
                 .setCategory(Notification.CATEGORY_SERVICE)
+                .setOnlyAlertOnce(true)
                 .setOngoing(true)
-                .addAction(new Notification.Action.Builder(null, "停止", stopIntent).build())
+                .addAction(new Notification.Action.Builder(null, "停止监听", stopIntent).build())
                 .build();
     }
 }

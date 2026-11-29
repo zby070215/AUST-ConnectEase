@@ -1,13 +1,15 @@
 package org.connectease.android;
 
 import android.content.Context;
-import android.content.SharedPreferences;
+import android.net.Uri;
+import android.os.Bundle;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 
 import org.json.JSONObject;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import javax.crypto.Cipher;
@@ -16,12 +18,7 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 final class CredentialStore {
-    private static final String PREFS = "connectease_private";
     private static final String KEY_ALIAS = "connectease_credentials_v1";
-    private static final String SEALED_AUTH = "sealed_auth";
-    private static final String TARGET_SSID = "target_ssid";
-    private static final String MONITOR_ENABLED = "monitor_enabled";
-    private static final String STATUS = "status";
     private static final int GCM_TAG_BITS = 128;
 
     static final class AuthConfig {
@@ -38,9 +35,31 @@ final class CredentialStore {
         }
     }
 
+    static final class Settings {
+        final String ssid;
+        final AuthConfig auth;
+
+        Settings(String ssid, AuthConfig auth) {
+            this.ssid = ssid;
+            this.auth = auth;
+        }
+    }
+
+    static final class MonitorState {
+        final boolean enabled;
+        final boolean listening;
+        final String status;
+
+        MonitorState(Bundle value) {
+            enabled = value.getBoolean(MonitorStateProvider.ENABLED);
+            listening = value.getBoolean(MonitorStateProvider.LISTENING);
+            status = value.getString(MonitorStateProvider.STATUS);
+        }
+    }
+
     private CredentialStore() {}
 
-    static void saveAuth(Context context, AuthConfig config) throws Exception {
+    static void saveSettings(Context context, String ssid, AuthConfig config) throws Exception {
         JSONObject json = new JSONObject();
         json.put("account", config.account);
         json.put("password", config.password);
@@ -49,61 +68,67 @@ final class CredentialStore {
 
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey());
-        byte[] iv = cipher.getIV();
         byte[] encrypted = cipher.doFinal(json.toString().getBytes(StandardCharsets.UTF_8));
-        String sealed = Base64.encodeToString(iv, Base64.NO_WRAP) + "."
+        String sealed = Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP) + "."
                 + Base64.encodeToString(encrypted, Base64.NO_WRAP);
-        preferences(context).edit().putString(SEALED_AUTH, sealed).apply();
+        Bundle data = new Bundle();
+        data.putString(MonitorStateProvider.TARGET_SSID, ssid);
+        data.putString(MonitorStateProvider.SEALED_AUTH, sealed);
+        if (!request(context, MonitorStateProvider.SAVE_SETTINGS, data).getBoolean(MonitorStateProvider.OK)) {
+            throw new IOException("Could not persist encrypted settings");
+        }
     }
 
-    static AuthConfig loadAuth(Context context) {
-        String sealed = preferences(context).getString(SEALED_AUTH, null);
-        if (sealed == null) return null;
+    static Settings loadSettings(Context context) {
+        Bundle data = request(context, MonitorStateProvider.READ_SETTINGS, null);
+        return new Settings(data.getString(MonitorStateProvider.TARGET_SSID),
+                decryptAuth(data.getString(MonitorStateProvider.SEALED_AUTH)));
+    }
 
+    private static AuthConfig decryptAuth(String sealed) {
+        if (sealed == null) return null;
         try {
             String[] parts = sealed.split("\\.", 2);
             if (parts.length != 2) return null;
             byte[] iv = Base64.decode(parts[0], Base64.NO_WRAP);
             byte[] encrypted = Base64.decode(parts[1], Base64.NO_WRAP);
+            KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore");
+            keyStore.load(null);
+            SecretKey key = (SecretKey) keyStore.getKey(KEY_ALIAS, null);
+            if (key == null) return null;
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), new GCMParameterSpec(GCM_TAG_BITS, iv));
+            cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, iv));
             JSONObject json = new JSONObject(new String(cipher.doFinal(encrypted), StandardCharsets.UTF_8));
-            return new AuthConfig(
-                    json.getString("account"),
-                    json.getString("password"),
-                    json.getString("suffix"),
-                    json.getString("endpoint"));
+            return new AuthConfig(json.getString("account"), json.getString("password"),
+                    json.getString("suffix"), json.getString("endpoint"));
         } catch (Exception ignored) {
             return null;
         }
     }
 
-    static void saveTargetSsid(Context context, String ssid) {
-        preferences(context).edit().putString(TARGET_SSID, ssid).apply();
+    static MonitorState getMonitorState(Context context) {
+        return new MonitorState(request(context, MonitorStateProvider.READ_MONITOR, null));
     }
 
-    static String getTargetSsid(Context context) {
-        return preferences(context).getString(TARGET_SSID, "AUST_Student");
+    static boolean setMonitorEnabled(Context context, boolean enabled, String status) {
+        Bundle data = new Bundle();
+        data.putBoolean(MonitorStateProvider.ENABLED, enabled);
+        data.putString(MonitorStateProvider.STATUS, status);
+        return request(context, MonitorStateProvider.SET_ENABLED, data).getBoolean(MonitorStateProvider.OK);
     }
 
-    static void setMonitorEnabled(Context context, boolean enabled) {
-        preferences(context).edit().putBoolean(MONITOR_ENABLED, enabled).apply();
+    static void setStatus(Context context, String status, boolean onlyIfEnabled) {
+        Bundle data = new Bundle();
+        data.putString(MonitorStateProvider.STATUS, status);
+        data.putBoolean(MonitorStateProvider.ENABLED, onlyIfEnabled);
+        request(context, MonitorStateProvider.SET_STATUS, data);
     }
 
-    static boolean isMonitorEnabled(Context context) {
-        return preferences(context).getBoolean(MONITOR_ENABLED, false);
-    }
-
-    static void setStatus(Context context, String status) {
-        preferences(context).edit().putString(STATUS, status).apply();
-    }
-
-    static String getStatus(Context context) {
-        return preferences(context).getString(STATUS, "尚未开启自动认证");
-    }
-
-    private static SharedPreferences preferences(Context context) {
-        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    private static Bundle request(Context context, String operation, Bundle data) {
+        Uri uri = Uri.parse("content://" + context.getPackageName() + MonitorStateProvider.AUTHORITY_SUFFIX);
+        Bundle result = context.getContentResolver().call(uri, operation, null, data);
+        if (result == null) throw new IllegalStateException("Monitor state unavailable");
+        return result;
     }
 
     private static SecretKey getOrCreateKey() throws Exception {
@@ -115,8 +140,7 @@ final class CredentialStore {
 
         KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
         generator.init(new KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setRandomizedEncryptionRequired(true)

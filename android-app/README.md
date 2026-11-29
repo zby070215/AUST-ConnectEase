@@ -43,10 +43,18 @@
 命令行构建：
 
 ```powershell
-.[0m\gradlew.bat assembleDebug
+.\gradlew.bat assembleDebug
 ```
 
 调试 APK 输出到 `app/build/outputs/apk/debug/app-debug.apk`。首次构建需要从 Google Maven 获取 Material Components 依赖。
+
+### 签名发布包
+
+1. 首次发布时，在 Git 工作区之外使用 `keytool -genkeypair -keystore release-key.jks -storetype JKS -alias aust-connectease -keyalg RSA -keysize 2048 -validity 10000` 生成签名密钥。为已发布的 APK 制作更新时，继续使用原密钥，不要重新生成。
+2. 将 `keystore.properties.example` 复制到密钥所在目录并重命名为 `keystore.properties`，填写密钥库密码、别名和密钥密码。`storeFile` 相对于此配置文件的位置解析；若填写 Windows 绝对路径，请使用正斜杠。
+3. 在项目根目录运行 `.\gradlew.bat assembleRelease "-PconnectEaseSigningProperties=D:/private/keystore.properties"`，把示例路径替换为实际配置文件的路径。若将配置文件放在项目根目录，可以省略 `-P` 参数。签名 APK 输出到 `app/build/outputs/apk/release/app-release.apk`。
+
+请安全备份签名密钥和密码，不要将它们提交到 Git 或作为发布附件上传。未配置签名时，Release 构建只会生成未签名的 APK。调试版和发布版签名不同，不能直接覆盖安装；卸载调试版会清除应用内保存的配置。
 
 ## 许可
 

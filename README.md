@@ -102,3 +102,5 @@ print(response.text)
 ## Android 应用
 
 本仓库另提供 Android 自动认证应用，源码和 Android Studio 构建说明见 [`android-app/`](android-app/README.md)。该应用使用独立的 MIT 许可（见 `android-app/LICENSE`）；仓库原有脚本的许可仍见根目录 `LICENSE`。
+
+已签名的 Android 安装包可在 [GitHub Releases](https://github.com/zby070215/AUST-ConnectEase/releases/tag/android-v1.0.0) 下载。

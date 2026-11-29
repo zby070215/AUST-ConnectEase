@@ -2,6 +2,32 @@ plugins {
     id 'com.android.application'
 }
 
+def releaseSigningPath = providers.gradleProperty('connectEaseSigningProperties').orNull
+def releaseSigningPropertiesFile = rootProject.file(releaseSigningPath ?: 'keystore.properties')
+def releaseSigningProperties = new Properties()
+File releaseSigningKeystore = null
+if (releaseSigningPath != null || releaseSigningPropertiesFile.exists()) {
+    if (!releaseSigningPropertiesFile.isFile()) {
+        throw new GradleException('Release signing properties file not found.')
+    }
+    releaseSigningPropertiesFile.withInputStream { stream ->
+        releaseSigningProperties.load(stream)
+    }
+    def missingFields = ['storeFile', 'storePassword', 'keyAlias', 'keyPassword'].findAll { field ->
+        !releaseSigningProperties.getProperty(field)?.trim()
+    }
+    if (missingFields) {
+        throw new GradleException("Missing release signing fields: ${missingFields.join(', ')}")
+    }
+    def storePath = releaseSigningProperties.getProperty('storeFile')
+    def candidate = new File(storePath)
+    releaseSigningKeystore = candidate.isAbsolute()
+            ? candidate : new File(releaseSigningPropertiesFile.parentFile, storePath)
+    if (!releaseSigningKeystore.isFile()) {
+        throw new GradleException('Release signing keystore not found.')
+    }
+}
+
 android {
     namespace 'org.connectease.android'
     compileSdk 36
@@ -12,6 +38,25 @@ android {
         targetSdk 35
         versionCode 1
         versionName '1.0.0'
+    }
+
+    if (releaseSigningKeystore != null) {
+        signingConfigs {
+            release {
+                storeFile releaseSigningKeystore
+                storePassword releaseSigningProperties.getProperty('storePassword')
+                keyAlias releaseSigningProperties.getProperty('keyAlias')
+                keyPassword releaseSigningProperties.getProperty('keyPassword')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            if (releaseSigningKeystore != null) {
+                signingConfig signingConfigs.release
+            }
+        }
     }
 
     compileOptions {
